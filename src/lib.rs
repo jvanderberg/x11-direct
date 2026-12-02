@@ -55,7 +55,7 @@
 //! | cursor | `cursor(Cursor::Hand)` and the rest: smooth macOS-style hand and I-beam with RENDER, else the cursor font. `define_cursor` sets your own ARGB image |
 //! | input | `event()` returns key down and up (a real release, unlike a terminal; a held key repeats as up/down pairs), mouse buttons and motion, resize (draw again) and close. `key` is ASCII (Latin-1) for printable keys, else a [`key`] constant; `mods` holds [`MOD_SHIFT`], [`MOD_CTRL`], [`MOD_ALT`]. `pointer()` asks where the mouse is, even outside the window |
 //! | window | `background(pixel)` before `window()`, for what the window shows where nothing is drawn yet; `min_size(w, h)` after it |
-//! | timing | `sync()` waits until the server has drawn everything sent (call it after `present()` so a slow link can't queue up old frames); `fence()` after `present()` and `fence_wait()` before the next one instead, to draw the next frame while the last one travels; `wait(ms)`, `wait_with(fds, ms)` (also wakes for other files), `flush()`, `fd()`, `pending()` |
+//! | timing | `sync()` waits until the server has drawn everything sent (call it after `present()` so a slow link can't queue up old frames); `fence()` after `present()` and `fence_wait()` before the next one instead, to draw the next frame while the last one travels; `fence_busy()` says whether that frame is still on its way, without waiting; `wait(ms)`, `wait_with(fds, ms)` (also wakes for other files), `flush()`, `fd()`, `pending()` |
 //!
 //! Needs a TrueColor display (any current server, XQuartz and Xvfb
 //! included) that lets this machine connect: on a remote machine with the

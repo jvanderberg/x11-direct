@@ -28,7 +28,11 @@ encoding is simple. The full specification is "X Window System Protocol"
   by code: 2/3 keys, 4/5 buttons, 6 motion, 12 expose, 22 configure,
   33 client message. It prints errors as `x11: error E from request R`,
   where R is the opcode. When a request misbehaves, look for that line on
-  stderr.
+  stderr. The exception is errors that are expected: while `self.quiet`
+  holds a range of sequence numbers (`font()` and `font_cell()` set it
+  around their OpenFont, QueryFont, QueryTextExtents and ListFonts, since
+  a font that isn't there fails them), errors for those requests aren't
+  printed.
 
 The library's state: `self.win` (the window), `self.back` (the back
 buffer), `self.gc` (the GC for drawing, whose foreground is `self.color`),
@@ -43,7 +47,9 @@ buffer), `self.gc` (the GC for drawing, whose foreground is `self.color`),
 
 ```rust
 pub fn title_utf8(&mut self, title: &str) {
-    let (prop, utf8) = (self.atom("_NET_WM_NAME"), self.atom("UTF8_STRING"));
+    // both asked for at once, then both replies: one round trip
+    let (p, u) = (self.atom_ask("_NET_WM_NAME"), self.atom_ask("UTF8_STRING"));
+    let (prop, utf8) = (self.atom_reply(p), self.atom_reply(u));
     let t = title.as_bytes();
     let win = self.win;
     self.req(18, 0, 6 + (t.len() as u32).div_ceil(4)); // ChangeProperty, mode Replace
