@@ -56,7 +56,11 @@ pub fn title_utf8(&mut self, title: &str) {
 }
 ```
 
-`atom()` is a round trip, so look atoms up once and keep them.
+An atom's reply is a round trip, so look atoms up once and keep them,
+and ask for several together: `atom_ask` sends the request and returns
+its sequence number, and `atom_reply` waits for that reply. Replies come
+in order, so a batch of asks costs one trip (`open` and the clipboard do
+this). The same `reply(seq)` works for any request with a reply.
 
 ### The bell
 
@@ -121,8 +125,10 @@ the same GC.
 
 ## RENDER, as used here
 
-- **Text:** a glyph set in A8 format (CreateGlyphSet), glyphs added in
-  batches under 16 KB (AddGlyphs, each glyph's rows padded to 4 bytes),
+- **Text:** a glyph set in A8 format (CreateGlyphSet), glyphs added the
+  first time each is drawn, in batches under 16 KB (AddGlyphs, each
+  glyph's rows padded to 4 bytes, sent just before the CompositeGlyphs8
+  that uses them),
   then CompositeGlyphs8 with a solid-fill picture (CreateSolidFill) as the
   source. The client rasterizes the outlines, so the server needs no
   fonts at all.

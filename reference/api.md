@@ -48,13 +48,13 @@ and the next `event()` returns `Event::Close`.
 | Call | Notes |
 |---|---|
 | `text(x, y, s)` | (x, y) is the left end of the **baseline**. Latin-1: other characters show as '?'. At most 254 characters per call. |
-| `font(xlfd) -> Font` | The first font matching the pattern, or `Font::FIXED` if none does. Fetches per-glyph widths for `text_width`. Up to 16 fonts. |
-| `font_cell(xlfd) -> Font` | For a fixed-width font, including big Unicode ones: it measures one glyph instead of fetching them all. |
+| `font(xlfd) -> Font` | The first font matching the pattern, or `Font::FIXED` if none does. Fetches per-glyph widths for `text_width`. One round trip. Up to 16 fonts. |
+| `font_cell(xlfd) -> Font` | For a fixed-width font, including big Unicode ones: it measures one glyph instead of fetching them all. One round trip, two for a scalable font. |
 | `text_font(f)` | The font for `text` and `text_unicode` from now on. |
 | `text_unicode(x, y, s)` | Characters up to U+FFFF, for an `iso10646-1` font. It advances by the font's cell width. |
 | `text_width(f, s) -> i32` | Computed locally, so it costs nothing to send. |
 | `font_ascent(f)`, `font_descent(f)` | Above and below the baseline. A row's height is ascent + descent + padding. |
-| `font_ttf(data, name, px) -> Font` | Anti-aliased text from a TrueType file's bytes (`.ttf`, or a `.ttc` collection: the face whose full name is `name`, such as `"Helvetica Neue Bold"`, else the first), `px` pixels to the em. Rasterized on the client and sent once as a RENDER glyph set (about 25 KB for a 13 px font), then text costs the same as core text. Latin-1 only; glyf outlines, not CFF (`.otf`). `Font::FIXED` without RENDER or if the file can't be read, so fall back to `font()`. Works with `text`, `text_width`, `font_ascent` and the rest. |
+| `font_ttf(data, name, px) -> Font` | Anti-aliased text from a TrueType file's bytes (`.ttf`, or a `.ttc` collection: the face whose full name is `name`, such as `"Helvetica Neue Bold"`, else the first), `px` pixels to the em. Rasterized on the client; each glyph is sent to a RENDER glyph set the first time it is drawn, so the first frames carry only the few dozen on screen rather than all of Latin-1 (about 25 KB for a 13 px font). After that text costs the same as core text. Latin-1 only; glyf outlines, not CFF (`.otf`). `Font::FIXED` without RENDER or if the file can't be read, so fall back to `font()`. Works with `text`, `text_width`, `font_ascent` and the rest. |
 | `has_render() -> bool` | Whether the server has the RENDER extension: `font_ttf`, the `aa_` calls, `blend_rect` and the smooth cursors need it. Xorg, Xvfb and XQuartz have it; an untrusted `ssh -X` client doesn't (use `-Y`). |
 
 ## Canvases, masks and stencils
@@ -108,6 +108,7 @@ draws nothing without RENDER, so fall back to the plain calls:
 | `flush()` | Sends what's buffered. Most calls that wait flush first. |
 | `sync()` | A round trip: returns once the server has handled everything sent. Events read meanwhile are queued. |
 | `fence()` / `fence_wait()` | Mark the frame just presented, and wait for the last mark: one frame in flight. |
+| `fence_busy() -> bool` | Whether the last mark is still on its way, without waiting. A program that draws only to show progress can skip a frame while one is in flight. |
 | `event() -> Option<Event>` | The next event, never blocking. Also re-shows the back buffer after the window is uncovered. |
 | `wait(ms)` | Flushes, then sleeps until an event arrives or `ms` pass (-1: no limit). Non-event messages don't end the sleep. |
 | `wait_with(&[fd], ms) -> Vec<bool>` | The same, but also wakes when one of the fds can be read, and says which. |

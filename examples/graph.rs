@@ -13,7 +13,8 @@
 //!   - the label is sent only when its text changes;
 //!   - fonts by XLFD pattern, falling back to "fixed" when the server
 //!     doesn't have them;
-//!   - sync() after each frame, so a slow link can't queue up old frames;
+//!   - a fence after each frame, so a slow link can't queue up old frames
+//!     and the program doesn't wait a round trip for each one;
 //!   - a timer loop: wait() sleeps until input or the next sample is due.
 
 use std::time::{Duration, Instant};
@@ -235,7 +236,7 @@ fn main() {
                     format!("value {v:3}   {bytes} bytes/update   every {period} ms"),
                 );
                 x.present();
-                x.sync();
+                x.fence();
             }
         }
         if !paused && now >= next {
@@ -252,7 +253,7 @@ fn main() {
                 format!("value {v:3}   {bytes} bytes/update   every {period} ms"),
             );
             x.present();
-            x.sync(); // don't run ahead of the server
+            x.fence(); // one update in flight: don't run ahead of the server
             bytes = x.sent() - before;
         }
         let until = if paused {

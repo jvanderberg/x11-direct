@@ -231,8 +231,9 @@ rectangle per run of one colour in each column.
 
 **Prefer an outline font.** With RENDER (every current server, but not an
 untrusted `ssh -X` client), `font_ttf` reads a TrueType file on the
-*client*, rasterizes it with anti-aliasing and sends the glyphs once
-(about 25 KB a font). The server needs no fonts at all, and text then
+*client*, rasterizes it with anti-aliasing and sends each glyph the first
+time it is drawn (about 25 KB for all of Latin-1, but a first frame needs
+only the few dozen on screen). The server needs no fonts at all, and text then
 costs what core text costs. Try a list and fall back to the core fonts:
 
 ```rust
