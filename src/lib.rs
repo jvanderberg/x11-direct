@@ -55,7 +55,7 @@
 //! | cursor | `cursor(Cursor::Hand)` and the rest: smooth macOS-style hand and I-beam with RENDER, else the cursor font. `define_cursor` sets your own ARGB image |
 //! | input | `event()` returns key down and up (a real release, unlike a terminal; a held key repeats as up/down pairs), mouse buttons and motion, resize (draw again) and close. `key` is ASCII (Latin-1) for printable keys, else a [`key`] constant; `mods` holds [`MOD_SHIFT`], [`MOD_CTRL`], [`MOD_ALT`]. `pointer()` asks where the mouse is, even outside the window |
 //! | window | `background(pixel)` before `window()`, for what the window shows where nothing is drawn yet; `min_size(w, h)` after it |
-//! | timing | `sync()` waits until the server has drawn everything sent (call it after `present()` so a slow link can't queue up old frames); `fence()` after `present()` and `fence_wait()` before the next one instead, to draw the next frame while the last one travels; `wait(ms)`, `wait_with(fds, ms)` (also wakes for other files), `flush()`, `fd()`, `pending()` |
+//! | timing | `sync()` waits until the server has drawn everything sent (call it after `present()` so a slow link can't queue up old frames); `fence()` after `present()` and `fence_wait()` before the next one instead, to draw the next frame while the last one travels; `fence_busy()` says whether that frame is still on its way, without waiting; `wait(ms)`, `wait_with(fds, ms)` (also wakes for other files), `flush()`, `fd()`, `pending()` |
 //!
 //! Needs a TrueColor display (any current server, XQuartz and Xvfb
 //! included) that lets this machine connect: on a remote machine with the
@@ -283,6 +283,17 @@ struct FontInfo {
     defw: i32,
     widths: Vec<i16>, // of minc..=maxc, or empty: every glyph is defw wide
     glyphset: u32,    // a RENDER glyph set (an outline font), or 0: a core font
+    // an outline font's glyphs, by Latin-1 code, until each is first drawn
+    // and sent to the server
+    unsent: Vec<Option<(ttf::Glyph, i32)>>,
+}
+
+/// How measuring a fixed-width font went (`font_cell`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cell {
+    Ok,
+    Missing, // it didn't open
+    NoWidth, // it opened, but has no width: close it
 }
 
 /// The RENDER extension, once found: its opcode, the picture formats in
@@ -330,6 +341,9 @@ pub struct X11 {
     expose: bool,
     fence_seq: u32,
     fence_on: bool,
+    // errors for requests from..=to (sequence numbers) are expected, such
+    // as a font that isn't there, and not reported
+    quiet: Option<(u32, u32)>,
     fonts: Vec<FontInfo>,
     cur_font: usize,
     gc1: u32,
@@ -656,12 +670,16 @@ impl X11 {
         Some(extra)
     }
 
-    /// Send what is buffered and wait for the reply to the last request;
-    /// events that arrive first are queued. None on an error or lost link.
-    fn roundtrip(&mut self) -> Option<([u8; 32], Vec<u8>)> {
-        // Remember which reply: handling an event below can send requests
-        // (repainting after Expose, a new back buffer after a resize).
-        let want = self.seq & 0xffff;
+    /// The sequence number of the last request, to wait for its reply later.
+    fn last(&self) -> u32 {
+        self.seq & 0xffff
+    }
+
+    /// Send what is buffered and wait for the reply to request `want` (from
+    /// `last`); events that arrive first are queued. Replies come in order,
+    /// so several requests can be sent and their replies waited for one
+    /// after another, all in one round trip. None on an error or lost link.
+    fn reply(&mut self, want: u32) -> Option<([u8; 32], Vec<u8>)> {
         self.flush();
         loop {
             let mut b = [0u8; 32];
@@ -676,6 +694,13 @@ impl X11 {
             }
             self.handle(&b);
         }
+    }
+
+    /// Send what is buffered and wait for the reply to the last request.
+    fn roundtrip(&mut self) -> Option<([u8; 32], Vec<u8>)> {
+        // Remember which reply: handling an event while waiting can send
+        // requests (repainting after Expose, a new back buffer after a resize).
+        self.reply(self.last())
     }
 
     fn keysym(&self, keycode: i32, state: u32) -> u32 {
@@ -774,7 +799,15 @@ impl X11 {
         let y = get16(b, 26) as i16 as i32;
         let mods = get16(b, 28);
         match code {
-            0 => eprintln!("x11: error {} from request {}", b[1], b[10]),
+            0 => {
+                let s = get16(b, 2);
+                let expected = self.quiet.is_some_and(|(from, to)| {
+                    s.wrapping_sub(from) & 0xffff <= to.wrapping_sub(from) & 0xffff
+                });
+                if !expected {
+                    eprintln!("x11: error {} from request {}", b[1], b[10]);
+                }
+            }
             2 => {
                 let key = self.keysym(b[1] as i32, mods);
                 self.push(Event::KeyDown { key, x, y, mods })
@@ -840,13 +873,18 @@ impl X11 {
         }
     }
 
-    fn atom(&mut self, name: &str) -> u32 {
+    /// Ask for an atom; its reply's sequence number, for `atom_reply`.
+    fn atom_ask(&mut self, name: &str) -> u32 {
         let n = name.len() as u32;
         self.req(16, 0, 2 + n.div_ceil(4)); // InternAtom
         self.put16(n);
         self.put16(0);
         self.put_padded(name.as_bytes());
-        self.roundtrip().map_or(0, |(b, _)| get32(&b, 8))
+        self.last()
+    }
+
+    fn atom_reply(&mut self, seq: u32) -> u32 {
+        self.reply(seq).map_or(0, |(b, _)| get32(&b, 8))
     }
 
     /// Pick what we need out of the set-up reply.
@@ -945,6 +983,7 @@ impl X11 {
             expose: false,
             fence_seq: 0,
             fence_on: false,
+            quiet: None,
             fonts: vec![FontInfo::default()],
             cur_font: 0,
             gc1: 0,
@@ -995,27 +1034,28 @@ impl X11 {
             )));
         }
 
+        // Everything open asks for goes in one batch, so that on a slow link
+        // it costs one round trip rather than one for each answer.
         let (min_kc, count) = (x.min_kc as u32, x.kc_count as u32);
         x.req(101, 0, 2); // GetKeyboardMapping
         x.put8(min_kc);
         x.put8(count);
         x.put16(0);
-        if let Some((b, syms)) = x.roundtrip() {
+        let s_map = x.last();
+        x.fixed = x.new_id();
+        let fixed = x.fixed;
+        x.open_font(fixed, b"fixed");
+        let s_proto = x.atom_ask("WM_PROTOCOLS");
+        let s_delete = x.atom_ask("WM_DELETE_WINDOW");
+
+        if let Some((b, syms)) = x.reply(s_map) {
             x.syms_per = b[1] as i32;
             x.keysyms = (0..get32(&b, 4) as usize)
                 .map(|i| get32(&syms, i * 4))
                 .collect();
         }
-
-        x.fixed = x.new_id();
-        let fixed = x.fixed;
-        x.req(45, 0, 3 + 2); // OpenFont "fixed"
-        x.put32(fixed);
-        x.put16(5);
-        x.put16(0);
-        x.put_padded(b"fixed");
-        x.wm_protocols = x.atom("WM_PROTOCOLS");
-        x.wm_delete = x.atom("WM_DELETE_WINDOW");
+        x.wm_protocols = x.atom_reply(s_proto);
+        x.wm_delete = x.atom_reply(s_delete);
         if x.dead {
             return Err(other(format!("x11: lost the connection to {d}")));
         }
@@ -1245,40 +1285,54 @@ impl X11 {
     // and gives Font::FIXED back if the server has none that match, so the
     // program still runs, in "fixed".
 
-    /// Read a font's metrics (QueryFont) into slot f.
-    fn font_metrics(&mut self, f: usize) {
+    /// Ask for the metrics of the font in slot f (QueryFont); the reply's
+    /// sequence number, for `font_reply`.
+    fn font_ask(&mut self, f: usize) -> u32 {
         let id = self.fonts[f].id;
         self.req(47, 0, 2); // QueryFont
         self.put32(id);
-        let Some((b, x)) = self.roundtrip().filter(|(_, x)| x.len() >= 28) else {
+        self.last()
+    }
+
+    /// Wait for the reply to `font_ask` (seq) and read the metrics into
+    /// slot f. False if the font isn't there; the slot then has defaults.
+    fn font_reply(&mut self, f: usize, seq: u32) -> bool {
+        let r = self.reply(seq);
+        let Some((b, x)) = r.as_ref().filter(|(_, x)| x.len() >= 28) else {
             let fi = &mut self.fonts[f];
             (fi.ascent, fi.descent, fi.defw) = (11, 2, 6);
-            return;
+            return r.is_some();
         };
         // x is the reply from byte 32 on: max-bounds' width is at byte 28,
         // so in b; the rest of the fixed part follows in x.
         let fi = &mut self.fonts[f];
-        fi.defw = get16(&b, 28) as i16 as i32;
-        fi.minc = get16(&x, 8) as i32;
-        fi.maxc = get16(&x, 10) as i32;
-        fi.ascent = get16(&x, 20) as i16 as i32;
-        fi.descent = get16(&x, 22) as i16 as i32;
-        let nprops = get16(&x, 14) as usize;
-        let m = get32(&x, 24) as usize;
+        fi.defw = get16(b, 28) as i16 as i32;
+        fi.minc = get16(x, 8) as i32;
+        fi.maxc = get16(x, 10) as i32;
+        fi.ascent = get16(x, 20) as i16 as i32;
+        fi.descent = get16(x, 22) as i16 as i32;
+        let nprops = get16(x, 14) as usize;
+        let m = get32(x, 24) as usize;
         let ci = 28 + 8 * nprops;
         if m > 0 && m as i32 == fi.maxc - fi.minc + 1 && ci + 12 * m <= x.len() {
-            fi.widths = (0..m).map(|i| get16(&x, ci + 12 * i + 4) as i16).collect();
+            fi.widths = (0..m).map(|i| get16(x, ci + 12 * i + 4) as i16).collect();
         }
+        true
     }
 
-    /// ListFonts: the first name that matches, if any.
-    fn list_font(&mut self, pattern: &str) -> Option<Vec<u8>> {
-        let p = pattern.as_bytes();
-        self.req(49, 0, 2 + (p.len() as u32).div_ceil(4));
+    /// ListFonts for the first name that matches; the reply's sequence
+    /// number, for `list_reply`.
+    fn list_ask(&mut self, pattern: &[u8]) -> u32 {
+        self.req(49, 0, 2 + (pattern.len() as u32).div_ceil(4));
         self.put16(1);
-        self.put16(p.len() as u32);
-        self.put_padded(p);
-        let (b, x) = self.roundtrip()?;
+        self.put16(pattern.len() as u32);
+        self.put_padded(pattern);
+        self.last()
+    }
+
+    /// The name ListFonts gave, if any matched.
+    fn list_reply(&mut self, seq: u32) -> Option<Vec<u8>> {
+        let (b, x) = self.reply(seq)?;
         if get16(&b, 8) == 0 || x.is_empty() {
             return None;
         }
@@ -1286,13 +1340,24 @@ impl X11 {
         Some(x[1..1 + n].to_vec())
     }
 
-    fn open_font(&mut self, name: &[u8]) -> usize {
-        let id = self.new_id();
-        self.req(45, 0, 3 + (name.len() as u32).div_ceil(4)); // OpenFont
+    /// OpenFont id by name or pattern (the first font that matches).
+    fn open_font(&mut self, id: u32, name: &[u8]) {
+        self.req(45, 0, 3 + (name.len() as u32).div_ceil(4));
         self.put32(id);
         self.put16(name.len() as u32);
         self.put16(0);
         self.put_padded(name);
+    }
+
+    /// CloseFont: a font that opened, but isn't used.
+    fn close_font(&mut self, id: u32) {
+        self.req(46, 0, 2);
+        self.put32(id);
+    }
+
+    /// A new font slot with a new id, for a font about to be opened.
+    fn new_font(&mut self) -> usize {
+        let id = self.new_id();
         self.fonts.push(FontInfo {
             id,
             ..Default::default()
@@ -1301,61 +1366,115 @@ impl X11 {
     }
 
     /// A font by XLFD pattern, or Font::FIXED if the server has none.
+    /// OpenFont and QueryFont go together, one round trip, and a font that
+    /// isn't there fails both quietly.
     pub fn font(&mut self, pattern: &str) -> Font {
         if self.fonts.len() >= MAX_FONTS || pattern.len() > 255 {
             return Font::FIXED;
         }
-        if self.list_font(pattern).is_none() {
+        let f = self.new_font();
+        let from = self.seq.wrapping_add(1) & 0xffff;
+        let id = self.fonts[f].id;
+        self.open_font(id, pattern.as_bytes());
+        let seq = self.font_ask(f);
+        self.quiet = Some((from, seq));
+        let ok = self.font_reply(f, seq);
+        self.quiet = None;
+        if !ok {
+            self.fonts.pop();
             return Font::FIXED;
         }
-        let f = self.open_font(pattern.as_bytes());
-        self.font_metrics(f);
         Font(f)
+    }
+
+    /// Open `name` as the font in slot f and measure one "M" in it; the
+    /// QueryTextExtents reply's sequence number, for `cell_reply`.
+    fn cell_ask(&mut self, f: usize, name: &[u8]) -> u32 {
+        let id = self.fonts[f].id;
+        self.open_font(id, name);
+        self.req(48, 1, 2 + 1); // QueryTextExtents of "M" (odd length: one CHAR2B)
+        self.put32(id);
+        self.put8(0); // CHAR2B: high byte first
+        self.put8(b'M' as u32);
+        self.put16(0);
+        self.last()
+    }
+
+    /// Read the "M" into slot f: every glyph is that wide.
+    fn cell_reply(&mut self, f: usize, seq: u32) -> Cell {
+        let Some((b, _)) = self.reply(seq) else {
+            return Cell::Missing;
+        };
+        if get32(&b, 16) as i32 <= 0 {
+            return Cell::NoWidth;
+        }
+        let fi = &mut self.fonts[f];
+        fi.ascent = get16(&b, 8) as i16 as i32;
+        fi.descent = get16(&b, 10) as i16 as i32;
+        fi.defw = get32(&b, 16) as i32;
+        fi.minc = 1; // no table: every glyph is defw wide
+        fi.maxc = 0;
+        Cell::Ok
     }
 
     /// A fixed-width font, for a grid of characters (a terminal), which may
     /// be a large Unicode one: QueryFont would send the metrics of every
     /// glyph, which can be hundreds of KB, so this measures one "M" instead
     /// (QueryTextExtents). All its characters are then that wide.
+    ///
+    /// It opens the pattern and, in the same round trip, lists the fonts
+    /// that match it. A scalable font won't open from a pattern with
+    /// wildcards: then it is opened by the name the server listed, which
+    /// takes one more trip.
     pub fn font_cell(&mut self, pattern: &str) -> Font {
         if self.fonts.len() >= MAX_FONTS || pattern.len() > 255 {
             return Font::FIXED;
         }
-        // Open it by the name the server gave: a scalable font won't open
-        // from a pattern with wildcards.
-        let Some(name) = self.list_font(pattern) else {
+        let f = self.new_font();
+        let from = self.seq.wrapping_add(1) & 0xffff;
+        let s_cell = self.cell_ask(f, pattern.as_bytes());
+        let s_list = self.list_ask(pattern.as_bytes());
+        self.quiet = Some((from, s_list));
+        let r = self.cell_reply(f, s_cell);
+        let listed = self.list_reply(s_list); // here already: the same trip
+        self.quiet = None;
+        if r == Cell::Ok {
+            return Font(f);
+        }
+        if r == Cell::NoWidth {
+            let id = self.fonts[f].id; // the pattern did open, after all
+            self.close_font(id);
+        }
+        let Some(name) = listed else {
+            self.fonts.pop();
             return Font::FIXED;
         };
-        let f = self.open_font(&name);
-        let id = self.fonts[f].id;
-        self.req(48, 1, 2 + 1); // QueryTextExtents of "M" (odd length: one CHAR2B)
-        self.put32(id);
-        self.put8(0); // CHAR2B: high byte first
-        self.put8(b'M' as u32);
-        self.put16(0);
-        match self.roundtrip() {
-            Some((b, _)) if get32(&b, 16) as i32 > 0 => {
-                let fi = &mut self.fonts[f];
-                fi.ascent = get16(&b, 8) as i16 as i32;
-                fi.descent = get16(&b, 10) as i16 as i32;
-                fi.defw = get32(&b, 16) as i32;
-                fi.minc = 1; // no table: every glyph is defw wide
-                fi.maxc = 0;
-                Font(f)
+        self.fonts[f].id = self.new_id();
+        let from = self.seq.wrapping_add(1) & 0xffff;
+        let s_cell = self.cell_ask(f, &name);
+        self.quiet = Some((from, s_cell));
+        let r = self.cell_reply(f, s_cell);
+        self.quiet = None;
+        if r != Cell::Ok {
+            if r == Cell::NoWidth {
+                let id = self.fonts[f].id;
+                self.close_font(id);
             }
-            _ => {
-                self.fonts.pop(); // listed, but it won't open
-                Font::FIXED
-            }
+            self.fonts.pop(); // listed, but it won't open: none
+            return Font::FIXED;
         }
+        Font(f)
     }
 
-    /// Slot 0 is "fixed", opened by open(); its metrics are read when needed.
+    /// Slot 0 is "fixed", opened by open(); its metrics are read when
+    /// needed (not before: on many servers "fixed" is a large Unicode font,
+    /// whose QueryFont reply is hundreds of KB).
     fn font_ready(&mut self, f: Font) -> usize {
         let f = if f.0 < self.fonts.len() { f.0 } else { 0 };
         if f == 0 && self.fonts[0].id == 0 {
             self.fonts[0].id = self.fixed;
-            self.font_metrics(0);
+            let seq = self.font_ask(0);
+            self.font_reply(0, seq);
         }
         f
     }
@@ -1438,13 +1557,15 @@ impl X11 {
 
     // ---- outline fonts, through the RENDER extension ----
     // Core fonts are bitmaps, drawn without anti-aliasing. font_ttf() reads
-    // a TrueType font, renders its Latin-1 characters here into 8-bit
-    // coverage images and stores them on the server in a glyph set, once.
+    // a TrueType font and renders its Latin-1 characters here into 8-bit
+    // coverage images; each is stored on the server in a glyph set the
+    // first time it is drawn.
     // text() then draws with them (CompositeGlyphs8: about the same bytes
     // as core text), blended in the current colour.
 
     /// Find RENDER (0.10 or later, for solid fills) and the picture formats
-    /// for glyphs (A8) and for this display's pixels.
+    /// for glyphs (A8) and for this display's pixels. Two round trips: the
+    /// extension, then its version and formats together.
     fn render_init(&mut self) -> Option<Render> {
         let name = b"RENDER";
         self.req(98, 0, 2 + (name.len() as u32).div_ceil(4)); // QueryExtension
@@ -1459,12 +1580,16 @@ impl X11 {
         self.req(major, 0, 3); // RenderQueryVersion
         self.put32(0);
         self.put32(11);
-        let (b, _) = self.roundtrip()?;
+        let s_version = self.last();
+        self.req(major, 1, 1); // RenderQueryPictFormats
+        let s_formats = self.last();
+        let version = self.reply(s_version);
+        let formats = self.reply(s_formats);
+        let (b, _) = version?;
         if get32(&b, 8) == 0 && get32(&b, 12) < 10 {
             return None;
         }
-        self.req(major, 1, 1); // RenderQueryPictFormats
-        let (b, x) = self.roundtrip()?;
+        let (b, x) = formats?;
         let n = get32(&b, 8) as usize;
         let (mut a8, mut rgb, mut argb) = (0, 0, 0);
         for i in 0..n {
@@ -1600,9 +1725,10 @@ impl X11 {
 
         let qmark = face.glyph_index('?' as u32);
         let mut widths = vec![0i16; 256];
-        // glyph id = the Latin-1 code; send them in batches of a few KB
-        let mut batch: Vec<(u32, ttf::Glyph, i32)> = Vec::new();
-        let mut size = 0;
+        // glyph id = the Latin-1 code. Each is sent the first time it is
+        // drawn (glyph_text), which on a slow link is a few dozen per font,
+        // not all of Latin-1 (about 25 KB at 13 px) before the first frame.
+        let mut unsent: Vec<Option<(ttf::Glyph, i32)>> = (0..256).map(|_| None).collect();
         for c in 32u32..256 {
             if (127..160).contains(&c) {
                 continue; // control characters
@@ -1613,17 +1739,7 @@ impl X11 {
             }
             let adv = (face.advance(g) * scale).round() as i32;
             widths[c as usize] = adv as i16;
-            let glyph = ttf::render(&face, g, scale, 0.82);
-            size += 12 + glyph.h * glyph.w.next_multiple_of(4) + 4;
-            batch.push((c, glyph, adv));
-            if size > 12_000 {
-                self.add_glyphs(major, gs, &batch);
-                batch.clear();
-                size = 0;
-            }
-        }
-        if !batch.is_empty() {
-            self.add_glyphs(major, gs, &batch);
+            unsent[c as usize] = Some((ttf::render(&face, g, scale, 0.82), adv));
         }
         self.fonts.push(FontInfo {
             id: 0,
@@ -1634,8 +1750,36 @@ impl X11 {
             defw: widths[b'?' as usize] as i32,
             widths,
             glyphset: gs,
+            unsent,
         });
         Font(self.fonts.len() - 1)
+    }
+
+    /// Send the glyphs of bytes that font f hasn't sent yet, in batches of
+    /// a few KB.
+    fn send_glyphs(&mut self, major: u32, f: usize, bytes: &[u8]) {
+        let gs = self.fonts[f].glyphset;
+        let mut batch: Vec<(u32, ttf::Glyph, i32)> = Vec::new();
+        let mut size = 0;
+        for &c in bytes {
+            let Some((glyph, adv)) = self.fonts[f]
+                .unsent
+                .get_mut(c as usize)
+                .and_then(Option::take)
+            else {
+                continue;
+            };
+            size += 12 + glyph.h * glyph.w.next_multiple_of(4) + 4;
+            batch.push((c as u32, glyph, adv));
+            if size > 12_000 {
+                self.add_glyphs(major, gs, &batch);
+                batch.clear();
+                size = 0;
+            }
+        }
+        if !batch.is_empty() {
+            self.add_glyphs(major, gs, &batch);
+        }
     }
 
     fn add_glyphs(&mut self, major: u32, gs: u32, glyphs: &[(u32, ttf::Glyph, i32)]) {
@@ -1673,6 +1817,7 @@ impl X11 {
         let Some(major) = self.render.as_ref().map(|r| r.major) else {
             return;
         };
+        self.send_glyphs(major, self.cur_font, bytes);
         let gs = self.fonts[self.cur_font].glyphset;
         let dst = self.dst();
         let dpict = self.picture(dst);
@@ -1712,12 +1857,21 @@ impl X11 {
         if let Some(a) = self.clip_atoms {
             return a;
         }
+        // all five in one round trip
+        let s = [
+            "CLIPBOARD",
+            "UTF8_STRING",
+            "TARGETS",
+            "TEXT",
+            "X11_DIRECT_PASTE",
+        ]
+        .map(|name| self.atom_ask(name));
         let a = ClipAtoms {
-            clipboard: self.atom("CLIPBOARD"),
-            utf8: self.atom("UTF8_STRING"),
-            targets: self.atom("TARGETS"),
-            text: self.atom("TEXT"),
-            xsel: self.atom("X11_DIRECT_PASTE"),
+            clipboard: self.atom_reply(s[0]),
+            utf8: self.atom_reply(s[1]),
+            targets: self.atom_reply(s[2]),
+            text: self.atom_reply(s[3]),
+            xsel: self.atom_reply(s[4]),
         };
         self.clip_atoms = Some(a);
         a
@@ -2473,6 +2627,21 @@ impl X11 {
             self.handle(&b);
         }
         self.fence_on = false;
+    }
+
+    /// Whether the last fence's reply is still to come: reads what has
+    /// arrived, but never waits. A program that draws only to show
+    /// progress can skip a frame while one is still on its way, instead of
+    /// waiting for the link.
+    pub fn fence_busy(&mut self) -> bool {
+        while self.fence_on && !self.dead && poll_fds(&[self.conn.fd()], 0)[0] {
+            let mut b = [0u8; 32];
+            if self.message(&mut b).is_none() {
+                break;
+            }
+            self.handle(&b);
+        }
+        self.fence_on && !self.dead
     }
 
     /// The next event, if there is one; never blocks.

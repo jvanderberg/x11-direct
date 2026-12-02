@@ -101,9 +101,9 @@ So:
    graph, blit the graph's canvas one step left and draw the new column.
 5. **Popups save what they cover.** Copy the area from `frame()` into a
    canvas before drawing the menu, and blit it back when it closes.
-6. **Don't run ahead of the server.** Call `sync()` after `present()`, or
-   pipeline with `fence()`/`fence_wait()`, so a slow link can't build up a
-   queue of stale frames.
+6. **Don't run ahead of the server.** Call `fence()` after `present()`
+   (or `sync()`, which waits a whole round trip each frame), so a slow
+   link can't build up a queue of stale frames.
 
 `reference/patterns.md` has each of these with working code, plus
 sprites with masks and stencils, tints, fonts, resizing, input handling,

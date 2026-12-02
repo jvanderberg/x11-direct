@@ -584,7 +584,7 @@ fn main() {
         }
         if changed {
             x.present();
-            x.sync();
+            x.fence(); // one frame in flight, not a round trip per frame
         }
         x.wait(-1);
     }
